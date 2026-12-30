@@ -1,54 +1,47 @@
 //! clap command-line definitions for mediapack.
 
-use clap::builder::styling::{AnsiColor, Effects, Styles};
-use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-const CLAP_STYLING: Styles = Styles::styled()
-    .header(AnsiColor::BrightYellow.on_default().effects(Effects::BOLD))
-    .usage(AnsiColor::BrightGreen.on_default().effects(Effects::BOLD))
-    .literal(AnsiColor::BrightCyan.on_default().effects(Effects::BOLD))
-    .placeholder(AnsiColor::BrightWhite.on_default());
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
     name = "mediapack",
     version,
-    styles = CLAP_STYLING,
-    about = "\x1b[1;36mCross-platform 7-Zip wrapper\x1b[0m with SHA-256 deduplication, EXIF YYYY-MM grouping, and Telegram / Internet Archive sync",
+    about = "Cross-platform 7-Zip wrapper with SHA-256 deduplication, EXIF YYYY-MM grouping, and Telegram / Internet Archive sync",
     after_help = "\
-\x1b[1;33mSTORAGE RULES & LIMITS:\x1b[0m
-  \x1b[1;36m• Telegram Saved Messages (Private):\x1b[0m
-      - Supports AES-256 + filename encryption (\x1b[32m--password\x1b[0m).
-      - Max \x1b[1;33m2 GB\x1b[0m per file -> pack with \x1b[32m--size 1.9GB\x1b[0m.
-  \x1b[1;35m• Internet Archive (Public):\x1b[0m
-      - Publicly visible to everyone; \x1b[1;31mDOES NOT accept password-protected/encrypted archives.\x1b[0m
-      - Pack \x1b[1;31mWITHOUT --password\x1b[0m when uploading to Internet Archive.
+STORAGE RULES & LIMITS:
+  * Telegram Saved Messages (Private):
+      - Supports AES-256 + filename encryption (--password).
+      - Max 2 GB per file -> pack with --size 1.9GB.
+  * Internet Archive (Public):
+      - Publicly visible to everyone; DOES NOT accept password-protected/encrypted archives.
+      - Pack WITHOUT --password when uploading to Internet Archive.
 
-\x1b[1;33mWORKFLOW EXAMPLES:\x1b[0m
-  \x1b[1;37m1. First-time engine setup (installs standalone 7zz & ia):\x1b[0m
-     \x1b[36m$ mediapack setup\x1b[0m
+WORKFLOW EXAMPLES:
+  1. First-time engine setup (installs standalone 7zz & ia):
+     mediapack setup
 
-  \x1b[1;37m2. Private Encrypted Backup -> Telegram Saved Messages:\x1b[0m
-     \x1b[36m$ mediapack pack --input ~/Pictures --output ~/Backups_tg --size 1.9GB --password \"your-secret\"\x1b[0m
-     \x1b[36m$ mediapack telegram-login --api-id 123456 --api-hash your_api_hash\x1b[0m
-     \x1b[36m$ mediapack upload-telegram --input ~/Backups_tg --delete-after\x1b[0m
-     \x1b[36m$ mediapack download-telegram --output ~/Restored_tg --extract --password \"your-secret\"\x1b[0m
+  2. Private Encrypted Backup -> Telegram Saved Messages:
+     mediapack pack --input ~/Pictures --output ~/Backups_tg --size 1.9GB --password \"your-secret\"
+     mediapack telegram-login --api-id 123456 --api-hash your_api_hash
+     mediapack upload-telegram --input ~/Backups_tg --delete-after
+     mediapack download-telegram --output ~/Restored_tg --extract --password \"your-secret\"
 
-  \x1b[1;37m3. Public Unencrypted Backup -> Internet Archive:\x1b[0m
-     \x1b[36m$ mediapack pack --input ~/PublicData --output ~/Backups_ia --size 20GB\x1b[0m
-     \x1b[36m$ mediapack upload-ia --input ~/Backups_ia --identifier unique-item-id-2026 --title \"Public Backup\"\x1b[0m
-     \x1b[36m$ mediapack download-ia --identifier unique-item-id-2026 --output ~/Restored_ia --extract\x1b[0m
+  3. Public Unencrypted Backup -> Internet Archive:
+     mediapack ia-login          (one-time: enter your archive.org email + password)
+     mediapack pack --input ~/PublicData --output ~/Backups_ia --size 20GB
+     mediapack upload-ia --input ~/Backups_ia --identifier unique-item-id-2026 --title \"Public Backup\"
+     mediapack download-ia --identifier unique-item-id-2026 --output ~/Restored_ia --extract
 
-  \x1b[1;37m4. List every packed archive with real/compressed sizes and where it is stored:\x1b[0m
-     \x1b[36m$ mediapack list\x1b[0m
-     \x1b[36m$ mediapack list --month 2026-12\x1b[0m
-     \x1b[36m$ mediapack list --search photo.jpg\x1b[0m
+  4. List every packed archive with real/compressed sizes and where it is stored:
+     mediapack list
+     mediapack list --month 2026-12
+     mediapack list --search photo.jpg
 
-  \x1b[1;37m5. Check deduplication index & upload history:\x1b[0m
-     \x1b[36m$ mediapack stats\x1b[0m"
+  5. Check deduplication index & upload history:
+     mediapack stats"
 )]
-
 pub struct Cli {
     /// Optional explicit path to 7zz / 7z executable
     #[arg(long, global = true)]
@@ -92,6 +85,15 @@ pub enum Commands {
         auto_setup: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+    },
+    /// Log in to your Internet Archive account once (stores S3 keys + cookies for `ia` uploads)
+    IaLogin {
+        /// Internet Archive account email (prompted if omitted)
+        #[arg(long)]
+        email: Option<String>,
+        /// Internet Archive account password (prompted if omitted; visible while typing)
+        #[arg(long)]
+        password: Option<String>,
     },
     /// Upload unencrypted .7z file(s) publicly to Internet Archive via `ia`
     UploadIa {

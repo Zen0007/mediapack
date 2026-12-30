@@ -2,7 +2,7 @@
 //! and the Internet Archive CLI (ia).
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,6 +71,15 @@ pub fn find_ia_binary(explicit: Option<&Path>) -> Option<PathBuf> {
         .is_ok()
     {
         return Some(PathBuf::from(candidate));
+    }
+    // pip --user installs the entry point here, which may not be on PATH.
+    if !cfg!(windows) {
+        if let Some(home) = dirs::home_dir() {
+            let user_bin = home.join(".local").join("bin").join("ia");
+            if user_bin.exists() {
+                return Some(user_bin);
+            }
+        }
     }
     None
 }
@@ -165,48 +174,52 @@ pub fn download_standalone_7z() -> Result<PathBuf> {
     Ok(dest_bin)
 }
 
-pub fn download_standalone_ia() -> Result<PathBuf> {
+/// The Internet Archive CLI is a Python package (no standalone binary exists),
+/// so install it with pip when possible.
+pub fn install_ia_cli() -> Result<PathBuf> {
+    if let Some(bin) = find_ia_binary(None) {
+        return Ok(bin);
+    }
     if cfg!(windows) {
-        bail!("On Windows, install `ia` via `pip install internetarchive` and ensure `ia.exe` is on PATH.");
+        bail!(
+            "On Windows, install the Internet Archive CLI manually: `pip install internetarchive` \
+             and make sure the Scripts directory containing ia.exe is on PATH."
+        );
     }
 
-    let dest_bin = managed_ia_path()?;
-    let bin_dir = dest_bin.parent().unwrap();
-    fs::create_dir_all(bin_dir)?;
+    let pip_ok = Command::new("python3")
+        .args(["-m", "pip", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
 
-    let url = "https://archive.org";
-    println!(
-        "Downloading official Internet Archive CLI (`ia`) from {} ...",
-        url
+    if pip_ok {
+        // `--user` first (safe for system Pythons); plain install as fallback
+        // (needed inside virtualenvs, which reject --user).
+        for args in [
+            vec!["-m", "pip", "install", "--user", "internetarchive"],
+            vec!["-m", "pip", "install", "internetarchive"],
+        ] {
+            println!("Trying `python3 {}`...", args.join(" "));
+            match Command::new("python3").args(&args).status() {
+                Ok(status) if status.success() => {
+                    if let Some(bin) = find_ia_binary(None) {
+                        println!("Installed Internet Archive CLI at {:?}", bin);
+                        return Ok(bin);
+                    }
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    bail!(
+        "Could not install the Internet Archive CLI automatically. Install it manually:\n  \
+             pip install internetarchive   (or: pipx install internetarchive)\n  \
+             then re-run `mediapack setup`."
     );
-
-    let resp = ureq::get(url)
-        .set("User-Agent", "mediapack-rust-cli")
-        .call()
-        .with_context(|| format!("failed to download {}", url))?;
-
-    let tmp_path = bin_dir.join("ia.tmp");
-    {
-        let mut reader = resp.into_reader();
-        let mut out = BufWriter::new(File::create(&tmp_path)?);
-        io::copy(&mut reader, &mut out)?;
-        out.flush()?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&tmp_path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp_path, perms)?;
-    }
-
-    fs::rename(&tmp_path, &dest_bin)?;
-    println!(
-        "Installed standalone Internet Archive CLI at {:?}",
-        dest_bin
-    );
-    Ok(dest_bin)
 }
 
 pub fn ensure_7z_engine(explicit: Option<&Path>, auto_setup: bool) -> Result<PathBuf> {
@@ -224,8 +237,8 @@ pub fn ensure_ia_engine(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(bin) = find_ia_binary(explicit) {
         return Ok(bin);
     }
-    println!("Internet Archive CLI (`ia`) not found. Downloading standalone `ia` binary...");
-    download_standalone_ia()
+    println!("Internet Archive CLI (`ia`) not found. Installing it via pip...");
+    install_ia_cli()
 }
 
 /// `mediapack setup`: install both engines (skipping `ia` with --skip-ia).
@@ -244,15 +257,19 @@ pub fn run_setup(
     }
 
     if !skip_ia {
-        if force {
-            download_standalone_ia()?;
-        } else if let Some(existing) = find_ia_binary(ia_explicit) {
-            println!(
-                "Internet Archive CLI (`ia`) already available at {:?}",
-                existing
-            );
-        } else {
-            download_standalone_ia()?;
+        if !force {
+            if let Some(existing) = find_ia_binary(ia_explicit) {
+                println!(
+                    "Internet Archive CLI (`ia`) already available at {:?}",
+                    existing
+                );
+            } else {
+                install_ia_cli()?;
+            }
+        } else if find_ia_binary(ia_explicit).is_none() {
+            // No standalone binary to force-redownload; keep an existing install,
+            // otherwise attempt a fresh pip install.
+            install_ia_cli()?;
         }
     }
     Ok(())

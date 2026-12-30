@@ -70,6 +70,9 @@ async fn main() -> Result<()> {
                 dry_run,
             )
         }
+        Commands::IaLogin { email, password } => {
+            ia::run_ia_login(email.as_deref(), password.as_deref())
+        }
         Commands::UploadIa {
             input,
             identifier,

@@ -1,4 +1,4 @@
-//! Internet Archive upload (`ia upload`) and download (`ia download`).
+//! Internet Archive login (`ia-login`), upload (`ia upload`) and download (`ia download`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,10 +7,173 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 
-use crate::engines::ensure_7z_engine;
+use crate::engines::{ensure_7z_engine, find_ia_binary};
 use crate::index::{load_index, mark_archive_stored, save_index, UploadedArchive};
 use crate::sevenzip::extract_7z_archive;
-use crate::util::compute_sha256;
+use crate::util::{compute_sha256, prompt_line};
+
+/// Log in to the Internet Archive account once: exchange email + password for
+/// S3 keys and session cookies, and write them to the same config file the
+/// `ia` CLI reads (`$IA_CONFIG_FILE`, else `~/.config/internetarchive/ia.ini`,
+/// legacy `~/.config/ia.ini` or `~/.ia`).
+pub fn run_ia_login(email: Option<&str>, password: Option<&str>) -> Result<()> {
+    let email = match email {
+        Some(e) if !e.trim().is_empty() => e.trim().to_string(),
+        _ => prompt_line("Enter your Internet Archive email: ")?,
+    };
+    let password = match password {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => prompt_line("Enter your Internet Archive password: ")?,
+    };
+    if email.is_empty() || password.is_empty() {
+        bail!("email and password must not be empty");
+    }
+
+    // Same protocol as `ia configure` (internetarchive's config.get_auth_config):
+    // POST form-encoded email/password to the xauthn login service.
+    println!("Authenticating {} against Internet Archive...", email);
+    let resp = ureq::post("https://archive.org/services/xauthn/?op=login")
+        .set("User-Agent", "mediapack-rust-cli")
+        .send_form(&[("email", email.as_str()), ("password", password.as_str())])
+        .map_err(|e| anyhow::anyhow!("failed to reach the Internet Archive login endpoint: {}", e))?;
+
+    let j: serde_json::Value = resp
+        .into_json()
+        .context("failed to parse the Internet Archive login response")?;
+
+    if j["success"].as_bool() != Some(true) {
+        let reason = j["values"]["reason"]
+            .as_str()
+            .or_else(|| j["error"].as_str())
+            .unwrap_or("unknown error");
+        let msg = match reason {
+            "account_not_found" => "Account not found, check your email and try again.".to_string(),
+            "account_bad_password" => "Incorrect password, try again.".to_string(),
+            other => format!("Authentication failed: {}", other),
+        };
+        bail!("{}", msg);
+    }
+
+    let access = j["values"]["s3"]["access"]
+        .as_str()
+        .context("login response did not include an S3 access key")?;
+    let secret = j["values"]["s3"]["secret"]
+        .as_str()
+        .context("login response did not include an S3 secret key")?;
+    let cookie_user = j["values"]["cookies"]["logged-in-user"].as_str().unwrap_or("");
+    let cookie_sig = j["values"]["cookies"]["logged-in-sig"].as_str().unwrap_or("");
+    let screenname = j["values"]["screenname"].as_str().unwrap_or("");
+
+    let config_path = resolve_ia_config_path()?;
+    write_ia_ini(
+        &config_path,
+        access,
+        secret,
+        cookie_user,
+        cookie_sig,
+        screenname,
+    )?;
+
+    println!("Internet Archive login successful{}!", {
+        if screenname.is_empty() {
+            String::new()
+        } else {
+            format!(" (logged in as {})", screenname)
+        }
+    });
+    println!("S3 keys + cookies saved to {:?}", config_path);
+    println!("`mediapack upload-ia` is now ready to use.");
+
+    if find_ia_binary(None).is_none() {
+        println!("Hint: the `ia` CLI (needed for uploads/downloads) is not installed yet. Run `mediapack setup` or `pip install internetarchive`.");
+    }
+
+    Ok(())
+}
+
+/// Resolve where the `ia` CLI reads its credentials from, mirroring
+/// internetarchive's `parse_config_file` search order:
+/// `$IA_CONFIG_FILE` → `$XDG_CONFIG_HOME/internetarchive/ia.ini`
+/// → `~/.config/ia.ini` → `~/.ia`; falls back to the XDG path when none exists.
+fn resolve_ia_config_path() -> Result<PathBuf> {
+    if let Some(env_file) = std::env::var_os("IA_CONFIG_FILE") {
+        return Ok(PathBuf::from(env_file));
+    }
+
+    let home = dirs::home_dir().context("could not determine home directory")?;
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+
+    let candidates = [
+        xdg_config_home.join("internetarchive").join("ia.ini"),
+        home.join(".config").join("ia.ini"),
+        home.join(".ia"),
+    ];
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+
+    Ok(candidates[0].clone())
+}
+
+/// Write the credentials INI exactly in the format the `ia` CLI parses.
+fn write_ia_ini(
+    path: &Path,
+    access: &str,
+    secret: &str,
+    cookie_user: &str,
+    cookie_sig: &str,
+    screenname: &str,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut ini = String::new();
+    ini.push_str("[s3]\n");
+    ini.push_str(&format!("access = {}\n", access));
+    ini.push_str(&format!("secret = {}\n", secret));
+    ini.push('\n');
+    ini.push_str("[cookies]\n");
+    ini.push_str(&format!("logged-in-user = {}\n", cookie_user));
+    ini.push_str(&format!("logged-in-sig = {}\n", cookie_sig));
+    ini.push('\n');
+    ini.push_str("[general]\n");
+    ini.push_str(&format!("screenname = {}\n", screenname));
+
+    fs::write(path, ini)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_ini_the_ia_cli_parses() {
+        let path = std::env::temp_dir().join(format!("mediapack_test_{}.ia.ini", std::process::id()));
+        write_ia_ini(&path, "AKEY", "SKEY", "user@example.com", "sig123", "screeny").unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        let expected = "[s3]\naccess = AKEY\nsecret = SKEY\n\n[cookies]\nlogged-in-user = user@example.com\nlogged-in-sig = sig123\n\n[general]\nscreenname = screeny\n";
+        assert_eq!(content, expected);
+        let _ = fs::remove_file(&path);
+    }
+}
 
 pub fn run_upload_ia(
     ia_bin: &Path,

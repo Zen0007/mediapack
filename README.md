@@ -45,6 +45,17 @@ mediapack pack --input ~/Pictures --output ~/Backups_tg --size 1.9GB --password 
 mediapack upload-telegram --input ~/Backups_tg --delete-after
 # ...later, on any machine:
 mediapack download-telegram --output ~/Restored_tg --extract --password "your-secret"
+# Download EVERYTHING (all tagged .7z files), then extract with password:
+mediapack download-telegram --output ~/Restored_tg --extract --password "your-secret"
+
+# Download ONE specific archive, no extraction:
+mediapack download-telegram --output ~/Restored_tg --filter "2026-12_part01.7z"
+
+# Download one whole month (all its parts), then extract:
+mediapack download-telegram --output ~/Restored_tg --filter "2026-12" --extract --password "your-secret"
+
+# If you packed with a custom tag, include it — otherwise nothing matches:
+mediapack download-telegram --output ~/Restored_tg --tag mytag --filter "2026-12"
 ```
 
 **B. Public unencrypted backup → Internet Archive**
